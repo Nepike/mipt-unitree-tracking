@@ -1,0 +1,8 @@
+# Robot side (G1 PC2, Ubuntu 22.04, system python3). OpenCV and numpy are already on the Unitree image -
+# do not pip-install opencv-python on the Jetson over the system build.
+opencv-python>=4.5
+numpy>=1.21
+# unitree_sdk2py is not on PyPI: https://github.com/unitreerobotics/unitree_sdk2_python
+# (on our robot: ~/unitree_sdk2_python, put on PYTHONPATH by scripts/run_on_robot.*)
+#
+# Operator PC: only an ssh client. sim/simulate.py needs plain Python 3.8+ (OpenCV/numpy are optional).
