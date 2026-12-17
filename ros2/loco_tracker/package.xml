@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>loco_tracker</name>
+  <version>0.1.0</version>
+  <description>LocoTracker: turns the Unitree G1 towards a target point with the legs and, if allowed, the waist.</description>
+  <maintainer email="Nepike@users.noreply.github.com">Nepike</maintainer>
+  <license>Unspecified</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>loco_tracker_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <!-- robot process: unitree_sdk2py (not a ROS package, on PYTHONPATH); red_target: python3-opencv, python3-numpy -->
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

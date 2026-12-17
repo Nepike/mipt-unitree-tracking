@@ -1,376 +1,350 @@
 #!/usr/bin/env python3
-"""Offline simulation of the tracker's control logic - no robot, no camera, no Unitree SDK needed.
+"""Offline simulation of the tracker logic against a virtual G1 (sim/world.py), in virtual time.
 
-The real tracker code (tracker/red_tracker.py, function run_robot) runs unchanged against a fake robot and a fake
-camera. The fake robot reproduces what was measured on the real G1 (see docs/robot-notes.md):
+Runs the control core of the ROS node (ros2/loco_tracker/loco_tracker/core) and, for comparison, the frozen
+v1 tracker (tracker/red_tracker.py, run_robot) unchanged. In every scenario a virtual person walks along a
+scripted bearing, and a script switches tracking on/off, allows the waist, makes another node take rt/arm_sdk,
+changes the robot mode or presses a remote button. The run is checked against expectations (PASS / FAIL).
+Exit code 0 = all passed.
 
-  * waist follows rt/arm_sdk commands (~80 ms lag); without arm_sdk Unitree pulls the waist back to 0
-  * loco velocity commands arrive with a 0.25 s delay and are IGNORED while rt/arm_sdk weight > 0
-  * turn rate is ~0.7x the command; commands below 0.3 rad/s are executed very sluggishly (marching)
-  * a small translation command without turning is not executed - the robot only marches in place and the
-    odometry drifts (~3 cm/s)
-  * turning in place walks the robot slightly forward
-  * the camera (75 deg HFOV, ~12 fps) sits on the torso; image noise grows while the robot steps
+  python sim/simulate.py                    # all scenarios on the core, a few seconds
+  python sim/simulate.py walk armctl -v     # selected scenarios, with the 2 Hz status lines
+  python sim/simulate.py --impl v1          # the v1 tracker in the same virtual world (v1 scenarios only)
+  python sim/simulate.py --impl both        # both, one after the other
+  python sim/simulate.py --seed 3           # other image noise
+  python sim/simulate.py --list             # scenarios with descriptions
 
-A virtual person walks along a scripted world bearing. Each scenario prints what the tracker logged plus a
-summary, and is checked against expectations (PASS / FAIL). Exit code 0 = all scenarios passed.
-
-  python sim/simulate.py                 # all scenarios
-  python sim/simulate.py walk stop -v    # selected scenarios, with the tracker's 2 Hz status lines
-
-Runs in real time (each scenario 8-26 s). Needs only Python 3.8+; OpenCV/numpy are stubbed if not installed.
+Scenarios `walk` ... `offtorso` are the v1 ones: the core runs them with Params.v1() (waist and legs, v1 freshness
+rules, 12 fps camera with 0.06 s latency). `mirrored` and `offtorso` test v1's camera sign/mount check and run on
+v1 only. The other scenarios are for the node: default Params (legs only unless the script allows the waist) and
+a CV node at 5 points/s with 0.25 s latency. Needs only Python 3.8+.
 """
 import argparse
-import collections
-import importlib.util
 import math
 import os
-import random
-import signal
 import sys
-import threading
-import time
-import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "ros2", "loco_tracker"))
+
+import world as W                                                    # noqa: E402
+from loco_tracker.core import Odom, Params, RobotState, Tracker      # noqa: E402
+
+STARTUP_S = 0.75        # robot process before the first enable: FSM check, first lowstate, settle (as v1)
+RAMP_IN_S = 1.5
+NODE_CV = dict(fps=5.0, latency=0.25)       # what the CV node is expected to deliver (docs/ros2-node.md)
 
 
-# ----------------------------------------------------------------------------- stubs and mocks
-def _stub_if_missing(name):
-    try:
-        __import__(name)
-    except ImportError:          # the simulation never touches the real camera/image code
-        sys.modules[name] = types.ModuleType(name)
+# ----------------------------------------------------------------------------------------------- core
+def robot_state(w):
+    q = [0.0] * 29
+    q[12] = w.q
+    return RobotState(t=w.t, rpy=(0.0, 0.0, W.wrap(w.yaw)), gyro_z=w.rate, q=q,
+                      dq=[w.legs_dq()] * 12 + [0.0] * 17, keys=w.keys)
 
 
-_stub_if_missing("cv2")
-_stub_if_missing("numpy")
-
-for _n in ["unitree_sdk2py", "unitree_sdk2py.core", "unitree_sdk2py.g1", "unitree_sdk2py.g1.loco", "unitree_sdk2py.idl",
-           "unitree_sdk2py.idl.unitree_hg", "unitree_sdk2py.idl.unitree_hg.msg", "unitree_sdk2py.idl.unitree_go",
-           "unitree_sdk2py.idl.unitree_go.msg", "unitree_sdk2py.utils"]:
-    _m = types.ModuleType(_n)
-    _m.__path__ = []
-    sys.modules[_n] = _m
-
-L = threading.Lock()
-SIM = {}
-RUN = {"id": 0}                  # bumped per scenario so the previous scenario's physics threads stop
-
-
-def reset():
-    SIM.clear()
-    SIM.update(q=0.0, yaw=0.0, rate=0.0, w=0.0, qc=0.0, arm_t=0.0, x=0.0, y=0.0, vxb=0.0, vyb=0.0, ox=0.0,
-               cmdq=collections.deque(), cmd=(0.0, 0.0, 0.0), cmd_until=0.0, blocked=0, cmd_log=[], marching=False)
-
-
-def arm_engaged(now):
-    return SIM["w"] > 1e-6 and now - SIM["arm_t"] < 0.2
-
-
-class _MotorCmd:
-    def __init__(self):
-        self.q = self.dq = self.tau = self.kp = self.kd = 0.0
-
-
-class _LowCmd:
-    def __init__(self):
-        self.motor_cmd = [_MotorCmd() for _ in range(35)]
-        self.crc = 0
-
-
-class _Publisher:
-    def __init__(self, *_a):
-        pass
-
-    def Init(self):
-        pass
-
-    def Write(self, c):
-        with L:
-            SIM["w"], SIM["qc"], SIM["arm_t"] = c.motor_cmd[29].q, c.motor_cmd[12].q, time.time()
-
-
-class _MotorState:
-    def __init__(self):
-        self.q = self.dq = self.tau_est = 0.0
-
-
-class _Imu:
-    def __init__(self):
-        self.rpy = [0.0, 0.0, 0.0]
-        self.gyroscope = [0.0, 0.0, 0.0]
-
-
-class _LowState:
-    def __init__(self):
-        self.motor_state = [_MotorState() for _ in range(35)]
-        self.imu_state = _Imu()
-        self.wireless_remote = [0] * 40
-
-
-class _Odom:
-    def __init__(self, x, y, yaw):
-        self.position = [x, y, 0.73]
-        self.imu_state = _Imu()
-        self.imu_state.rpy[2] = yaw
-
-
-def physics(now, dt):
-    # waist: ours while arm_sdk is engaged, otherwise Unitree's controller pulls it back to 0
-    if arm_engaged(now):
-        SIM["q"] += (SIM["w"] * SIM["qc"] - SIM["q"]) * min(1, dt / 0.08)
+def apply(tr, w, what, arg):
+    if what == "enable":
+        return tr.enable()
+    if what == "disable":
+        return tr.disable()
+    if what == "waist":
+        return tr.set_use_waist(arg)
+    if what == "home":
+        return tr.set_home()
+    if what == "ext_arm":
+        w.set_ext(arg)
+    elif what == "fsm":
+        w.fsm = arg
+    elif what == "keys":
+        w.keys = arg
     else:
-        SIM["q"] += (0 - SIM["q"]) * min(1, dt / 0.15)
-    # loco commands: 0.25 s transport delay, ignored while arm_sdk weight > 0
-    while SIM["cmdq"] and SIM["cmdq"][0][0] <= now:
-        _, c, dur = SIM["cmdq"].popleft()
-        SIM["cmd"], SIM["cmd_until"] = c, now + dur
-    vx, vy, vyaw = SIM["cmd"] if (now < SIM["cmd_until"] and not arm_engaged(now)) else (0.0, 0.0, 0.0)
-    marching = abs(vyaw) < 0.05 and 0 < math.hypot(vx, vy) < 0.3      # small pure translation: marches, no motion
-    if marching:
-        vx = vy = 0.0
-        SIM["ox"] += 0.03 * dt                                          # odometry drifts while marching
-    eff = vyaw * (0.7 if abs(vyaw) >= 0.3 else 0.25)                    # sluggish small turn commands
-    SIM["marching"] = marching or 0 < abs(vyaw) < 0.3
-    SIM["rate"] += (eff - SIM["rate"]) * min(1, dt / 0.3)
-    SIM["yaw"] += SIM["rate"] * dt
-    drift = 0.06 * abs(SIM["rate"]) / 0.4                               # turning in place walks forward a bit
-    SIM["vxb"] += (vx + drift - SIM["vxb"]) * min(1, dt / 0.3)
-    SIM["vyb"] += (vy - SIM["vyb"]) * min(1, dt / 0.3)
-    c, s = math.cos(SIM["yaw"]), math.sin(SIM["yaw"])
-    SIM["x"] += (c * SIM["vxb"] - s * SIM["vyb"]) * dt
-    SIM["y"] += (s * SIM["vxb"] + c * SIM["vyb"]) * dt
+        raise ValueError(what)
+    return None
 
 
-def _wrap(a):
-    return math.atan2(math.sin(a), math.cos(a))
+def run_core(w, sc, log, verbose):
+    params = sc["params"].replace(status_every=0.5) if verbose else sc["params"]
+    tr = Tracker(params, log=log)
+    script = sorted(sc["script"], key=lambda a: a[0])
+    trace, replies = [], []
+    while w.t < sc["length"] - 1e-9:
+        while script and script[0][0] <= w.t + 1e-9:
+            _, what, *arg = script.pop(0)
+            r = apply(tr, w, what, arg[0] if arg else None)
+            if r is not None:
+                replies.append((w.t, what, r))
+                log("%5.2fs %s -> %s: %s" % (w.t, what, "ok" if r[0] else "REFUSED", r[1]))
+        for f in w.delivered():
+            d = f["det"]
+            if d:       # the CV node publishes the point in base_link: camera mount + image angle
+                tr.observe(f["t_cap"], d["mount"] + d["th_img"], d["edge"], d["dist"])
+        out = tr.step(w.t, robot_state(w), Odom(*w.odom), fsm=(w.fsm, w.t), arm_ext=w.ext_w)
+        if out.arm is not None:
+            w.send_arm(out.arm.weight, out.arm.waist_q)
+        for c in out.legs:
+            w.send_legs(*c)
+        s = tr.status()
+        trace.append(dict(t=w.t, state=s["state"], owned=s["arm_sdk_owned"], facing=s["facing"],
+                          events=[e[0] for e in out.events]))
+        w.advance(params.dt)
+    if tr.stats:
+        for line in tr.summary_lines():
+            log(line)
+    return dict(trace=trace, replies=replies, tracker=tr)
 
 
-class _Subscriber:
-    def __init__(self, topic, _typ):
-        self.topic = topic
-
-    def Init(self, cb, _n):
-        threading.Thread(target=self._run, args=(cb, RUN["id"]), daemon=True).start()
-
-    def _run(self, cb, my_run):
-        last = time.time()
-        while RUN["id"] == my_run:
-            now = time.time()
-            if self.topic == "rt/lowstate":                             # 250 Hz is plenty for the logic
-                dt, last = now - last, now
-                with L:
-                    physics(now, dt)
-                    st = _LowState()
-                    st.motor_state[12].q = SIM["q"]
-                    st.imu_state.rpy[2] = _wrap(SIM["yaw"])
-                    st.imu_state.gyroscope[2] = SIM["rate"]
-                    for j in range(12):
-                        st.motor_state[j].dq = abs(SIM["rate"]) * 5 + math.hypot(SIM["vxb"], SIM["vyb"]) * 10 + \
-                            (2.0 if SIM["marching"] else 0.0)
-                cb(st)
-                time.sleep(0.004)
-            else:                                                       # rt/lf/odommodestate, 20 Hz
-                with L:
-                    o = _Odom(SIM["x"] + SIM["ox"], SIM["y"], _wrap(SIM["yaw"]))
-                cb(o)
-                time.sleep(0.05)
+# ----------------------------------------------------------------------------------------------- v1
+_V1 = {}
 
 
-class _LocoClient:
-    def SetTimeout(self, _t):
-        pass
+def run_v1(w, sc, log, verbose):
+    import v1_adapter
+    if "mod" not in _V1:
+        _V1["mod"] = v1_adapter.load(os.path.join(HERE, "..", "tracker", "red_tracker.py"))
 
-    def Init(self):
-        pass
-
-    def _Call(self, _api, _p):
-        return 0, "{\"data\":801}"                                      # walking mode
-
-
-sys.modules["unitree_sdk2py.core.channel"] = types.SimpleNamespace(
-    ChannelFactoryInitialize=lambda *a: None, ChannelPublisher=_Publisher, ChannelSubscriber=_Subscriber)
-sys.modules["unitree_sdk2py.g1.loco.g1_loco_api"] = types.SimpleNamespace(ROBOT_API_ID_LOCO_GET_FSM_ID=7001)
-sys.modules["unitree_sdk2py.g1.loco.g1_loco_client"] = types.SimpleNamespace(LocoClient=_LocoClient)
-sys.modules["unitree_sdk2py.idl.default"] = types.SimpleNamespace(unitree_hg_msg_dds__LowCmd_=_LowCmd)
-sys.modules["unitree_sdk2py.idl.unitree_hg.msg.dds_"] = types.SimpleNamespace(LowCmd_=object, LowState_=object)
-sys.modules["unitree_sdk2py.idl.unitree_go.msg.dds_"] = types.SimpleNamespace(SportModeState_=object)
-sys.modules["unitree_sdk2py.utils.crc"] = types.SimpleNamespace(CRC=lambda: types.SimpleNamespace(Crc=lambda c: 0))
-
-
-def load_tracker(path):
-    if "red_tracker" in sys.modules:             # pre-loaded (e.g. bundled into a single file)
-        return sys.modules["red_tracker"]
-    spec = importlib.util.spec_from_file_location("red_tracker", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-# ----------------------------------------------------------------------------- scenarios
-F_PX = 320 / math.tan(math.radians(37.5))        # 640 px wide, 75 deg HFOV
-
-
-def walk(points):
-    """Person's world bearing (deg, + = left of the robot's start heading) as a piecewise-linear walk."""
-    def f(t):
-        for (t0, d0), (t1, d1) in zip(points, points[1:]):
-            if t0 <= t < t1:
-                return math.radians(d0 + (d1 - d0) * (t - t0) / (t1 - t0))
-        return math.radians(points[-1][1])
-    return f
-
-
-def run_case(tr, name, scen, duration, mirrored=False, off_torso=False, show_status=False):
-    RUN["id"] += 1
-    time.sleep(0.1)
-    reset()
-    tr.STOP.clear()
-    seen_err, logged = [], []
-
-    class FakeLegs:
-        proc = True                              # LegTurner.command/stop_now check `self.proc is None`
-
-        def __init__(self, _enabled):
-            self.failed = False
-            self.sent = self.acks = self.fails = 0
-            self.lat_ms = []
-            self.active, self.cur_vyaw, self.last_sent = False, 0.0, 0.0
-
-        def _send(self, vx, vy, vyaw, d):
-            self.sent += 1
-            self.acks += 1
-            with L:
-                now = time.time()
-                if abs(vx) + abs(vy) + abs(vyaw) > 1e-6:
-                    SIM["cmd_log"].append(now)
-                    if arm_engaged(now):
-                        SIM["blocked"] += 1
-                SIM["cmdq"].append((now + 0.25, (vx, vy, vyaw), d))
-
-        command = tr.LegTurner.command
-        stop_now = tr.LegTurner.stop_now
-
-        def close(self):
-            self.stop_now()
-
-    class FakeVision:
-        def __init__(self):
-            self.t0 = time.time()
-            self.res, self.seen = None, 0.0
-            self.width, self.f_px = 640, F_PX
-            self.flow, self.prev = [], None
-
-        def snapshot(self):
-            now = time.time()
-            with L:
-                head = SIM["yaw"] + (0.0 if off_torso else SIM["q"])
-                stepping = abs(SIM["rate"]) > 0.05
-            if self.prev is None or now - self.prev[0] > 0.08:         # ~12 fps
-                if self.prev is not None:
-                    dx = (-1 if mirrored else 1) * F_PX * _wrap(head - self.prev[1]) + random.gauss(0, 0.1)
-                    self.flow.append((self.prev[0], now, dx, 0.9))
-                    th = _wrap(scen(now - self.t0) - head) + random.gauss(0, math.radians(1.0 if stepping else 0.3))
-                    if abs(th) < math.radians(37.5):
-                        self.res = dict(t=now, cx=0, cy=0, ex=0, theta=(th if mirrored else -th), area=0.05,
-                                        bbox=(0, 0, 1, 1), edge=abs(th) > math.radians(34))
-                        self.seen = now
-                        seen_err.append(abs(th))
-                self.prev = (now, head)
-            return self.res, self.seen, 0, 0
-
-        def flow_after(self, t):
-            return [e for e in self.flow if e[1] > t]
-
-        def preview_b64(self):
-            return None
+    def filtered(*a):
+        s = " ".join(str(x) for x in a)
+        is_status = " w=" in s and s[:7].strip().rstrip("s").replace(".", "").isdigit()
+        if verbose or not is_status:
+            log(s)
 
     args = argparse.Namespace(shadow=False, limit_deg=45.0, vmax_deg=60.0, deadband_deg=1.5, amax=4.0, kp=2.5,
                               no_body_turn=False, turn_on_deg=28.0, k_body=1.2, vyaw_max=0.6, body_limit_deg=170.0,
-                              no_hold=False, cam_lat=0.06, duration=duration, invert=False, preview_every=0)
-    print("=" * 30, name)
-    real_log, real_legs = tr.log, tr.LegTurner
+                              no_hold=False, cam_lat=w.latency, duration=sc["duration"], invert=False,
+                              preview_every=0)
+    v1_adapter.run(_V1["mod"], w, args, filtered)
+    return dict(trace=[], replies=[], tracker=None)
 
-    def filtered_log(*a):
-        s = " ".join(str(x) for x in a)
-        logged.append(s)
-        is_status = " w=" in s and s[:7].strip().rstrip("s").replace(".", "").isdigit()
-        if show_status or not is_status:
-            real_log(*a)
 
-    tr.log, tr.LegTurner = filtered_log, FakeLegs
-    t0 = time.time()
-    try:
-        tr.run_robot(args, FakeVision())
-    finally:
-        tr.log, tr.LegTurner = real_log, real_legs
-        signal.signal(signal.SIGINT, signal.default_int_handler)  # run_robot ignores Ctrl+C at its end
-    t_end = t0 + 1.5 + duration                                     # ramp-in + tracking
-    e = sorted(seen_err)
-    return dict(
-        aborted=next((s for s in logged if s.startswith("ABORT:")), None),
-        handoffs=sum("hand-off to legs" in s for s in logged),
-        body=math.degrees(SIM["yaw"]),
-        off_spot=100 * math.hypot(SIM["x"], SIM["y"]),
-        median=math.degrees(e[len(e) // 2]) if e else float("nan"),
-        leg_cmds=len(SIM["cmd_log"]),
-        late_cmds=sum(1 for t in SIM["cmd_log"] if t_end - 4.0 < t < t_end),
-        blocked=SIM["blocked"],
-        final_weight=SIM["w"])
+IMPLS = {"core": run_core, "v1": run_v1}
 
+
+# ----------------------------------------------------------------------------------------------- scenarios
+def fails(*pairs):
+    return [msg for ok, msg in pairs if not ok]
+
+
+def v1_case(desc, walk, duration, checks, world=None, impls=("core", "v1")):
+    return dict(desc=desc, walk=walk, world=world or {}, params=Params.v1(duration=duration), duration=duration,
+                script=[(STARTUP_S, "enable")], length=STARTUP_S + RAMP_IN_S + duration + 3.0,
+                late=(STARTUP_S + RAMP_IN_S + duration - 4.0, STARTUP_S + RAMP_IN_S + duration), impls=impls,
+                checks=checks)
+
+
+def node_case(desc, walk, length, script, checks, params=None, world=None):
+    wk = dict(NODE_CV)
+    wk.update(world or {})
+    return dict(desc=desc, walk=walk, world=wk, params=params or Params(), script=script, length=length,
+                late=(length - 4.0, length), impls=("core",), checks=checks)
+
+
+def facing(r, deg, tol=15):
+    return abs(W.wrap(math.radians(r["body"] - deg))) < math.radians(tol)
+
+
+def states_between(r, t0, t1):
+    return {x["state"] for x in r["trace"] if t0 <= x["t"] < t1}
+
+
+def reply(r, i):
+    return r["replies"][i][2]
+
+
+WALK = [(0, 10), (3, 10), (6.6, 100), (10.6, 100), (16, -60), (40, -60)]
 
 SCENARIOS = {
-    # key: (description, person walk, duration s, kwargs, checks(result) -> list of failures)
-    "walk": ("stands, walks left to +100, stands, walks right to -60",
-             walk([(0, 10), (3, 10), (6.6, 100), (10.6, 100), (16, -60), (40, -60)]), 24.0, {},
-             lambda r: [m for c, m in [(r["aborted"] is None, "aborted"),
-                                       (abs(r["body"] - (-60)) < 15, "did not end facing the person"),
-                                       (r["late_cmds"] == 0, "still stepping while the person stands")] if not c]),
-    "small": ("only small moves (+-15 deg): waist only, legs never",
-              walk([(0, 0), (2, 0), (4, 15), (6, -12), (8, 8), (10, 0), (40, 0)]), 12.0, {},
-              lambda r: [m for c, m in [(r["aborted"] is None, "aborted"), (r["leg_cmds"] == 0, "used the legs"),
-                                        (r["median"] < 4, "tracking error too large")] if not c]),
-    "fastoff": ("walks off fast right at the start, later comes back across",
-                walk([(0, 0), (1.0, 0), (3.3, 70), (12, 70), (15.5, -35), (40, -35)]), 20.0, {},
-                lambda r: [m for c, m in [(r["aborted"] is None, "aborted"),
-                                          (abs(r["body"] - (-35)) < 15, "did not end facing the person")] if not c]),
-    "stop": ("walks left to +60, then stands still: must stop stepping and go back to the waist",
-             walk([(0, 0), (2, 0), (4.5, 60), (40, 60)]), 18.0, {},
-             lambda r: [m for c, m in [(r["aborted"] is None, "aborted"),
-                                       (abs(r["body"] - 60) < 15, "did not end facing the person"),
-                                       (r["late_cmds"] == 0, "still stepping while the person stands")] if not c]),
-    "mirrored": ("mirrored camera: the sign/mount check must abort",
-                 walk([(0, 0), (1.5, 0), (3.5, 40), (40, 40)]), 8.0, {"mirrored": True},
-                 lambda r: [] if r["aborted"] and "sign/mount check FAILED" in r["aborted"] else ["did not abort"]),
-    "offtorso": ("camera not on the torso: legs must stay off, no abort",
-                 walk([(0, 0), (1.5, 0), (3.5, 40), (40, 40)]), 8.0, {"off_torso": True},
-                 lambda r: [m for c, m in [(r["aborted"] is None, "aborted"),
-                                           (r["leg_cmds"] == 0, "used the legs")] if not c]),
+    # ---- v1 scenarios: core with Params.v1() and v1 itself
+    "walk": v1_case("stands, walks left to +100, stands, walks right to -60", WALK, 24.0,
+                    lambda r: fails((r["aborted"] is None, "aborted"),
+                                    (facing(r, -60), "did not end facing the person"),
+                                    (r["late_cmds"] == 0, "still stepping while the person stands"))),
+    "small": v1_case("only small moves (+-15 deg): waist only, legs never",
+                     [(0, 0), (2, 0), (4, 15), (6, -12), (8, 8), (10, 0), (40, 0)], 12.0,
+                     lambda r: fails((r["aborted"] is None, "aborted"), (r["leg_cmds"] == 0, "used the legs"),
+                                     (r["median"] < 4, "tracking error too large"))),
+    "fastoff": v1_case("walks off fast right at the start, later comes back across",
+                       [(0, 0), (1.0, 0), (3.3, 70), (12, 70), (15.5, -35), (40, -35)], 20.0,
+                       lambda r: fails((r["aborted"] is None, "aborted"),
+                                       (facing(r, -35), "did not end facing the person"))),
+    "stop": v1_case("walks left to +60, then stands still: must stop stepping and go back to the waist",
+                    [(0, 0), (2, 0), (4.5, 60), (40, 60)], 18.0,
+                    lambda r: fails((r["aborted"] is None, "aborted"), (facing(r, 60), "did not end facing the person"),
+                                    (r["late_cmds"] == 0, "still stepping while the person stands"))),
+    "mirrored": v1_case("mirrored camera: the sign/mount check must abort",
+                        [(0, 0), (1.5, 0), (3.5, 40), (40, 40)], 8.0,
+                        lambda r: ([] if r["aborted"] and "sign/mount check FAILED" in r["aborted"]
+                                   else ["did not abort"]),
+                        world={"mirrored": True}, impls=("v1",)),
+    "offtorso": v1_case("camera not on the torso: legs must stay off, no abort",
+                        [(0, 0), (1.5, 0), (3.5, 40), (40, 40)], 8.0,
+                        lambda r: fails((r["aborted"] is None, "aborted"), (r["leg_cmds"] == 0, "used the legs")),
+                        world={"off_torso": True}, impls=("v1",)),
+
+    # ---- node scenarios: default Params, CV at 5 Hz with 0.25 s latency
+    "legs": node_case(
+        "legs only (default): the walk of `walk`, never touches rt/arm_sdk", WALK, 28.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (facing(r, -60), "did not end facing the person"),
+                        (r["late_cmds"] == 0, "still stepping while the person stands"),
+                        (r["arm_msgs"] == 0, "published to rt/arm_sdk"), (r["final"] == "TRACKING", "not tracking"),
+                        (r["sign_verified"], "sign check did not pass"))),
+    "legs_stop": node_case(
+        "legs only: walks left to +60 and stands; the legs must settle", [(0, 0), (2, 0), (4.5, 60), (40, 60)], 18.0,
+        [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (facing(r, 60, 10), "not facing the person"),
+                        (r["late_cmds"] == 0, "still stepping while the person stands"),
+                        (r["facing_end"], "status does not say `facing`"))),
+    "nosearch": node_case(
+        "legs only, search off: the person runs out of view to +150; the robot stops, LOST, no search",
+        [(0, 0), (2, 0), (3.5, 150), (40, 150)], 14.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (r["final"] == "LOST", "not LOST at the end"),
+                        ("SEARCHING" not in states_between(r, 0, 99), "searched"),
+                        (r["late_cmds"] == 0, "still stepping at the end"),
+                        (r["body"] < 120, "turned on towards the person")),
+        params=Params(search_enabled=False)),
+    "drops": node_case(
+        "legs only, CV misses 30% of the frames", WALK, 28.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (facing(r, -60), "did not end facing the person"),
+                        (r["late_cmds"] == 0, "still stepping while the person stands")),
+        world={"drop": 0.3}),
+    "waist": node_case(
+        "waist and legs with the node's CV; disabled at the end", WALK, 30.0,
+        [(0.5, "waist", True), (STARTUP_S, "enable"), (27.0, "disable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (facing(r, -60), "did not end facing the person"),
+                        (r["handoffs"] >= 1, "never handed off to the legs"),
+                        (r["final"] == "IDLE", "not idle after disable"),
+                        (r["final_weight"] == 0, "arm_sdk not released"))),
+    "armctl": node_case(
+        "legs only; ArmControl holds rt/arm_sdk 8-12 s while the person walks to +60: wait, then catch up",
+        [(0, 0), (8.5, 0), (10.5, 60), (40, 60)], 22.0,
+        [(STARTUP_S, "enable"), (8.0, "ext_arm", 1.0), (12.0, "ext_arm", 0.0)],
+        lambda r: fails((r["aborted"] is None, "aborted"), (r["foreign_cmds"] == 0, "sent leg commands while blocked"),
+                        ("LEGS_BLOCKED" in r["events"], "no LEGS_BLOCKED"),
+                        (states_between(r, 8.2, 11.9) == {"BLOCKED"}, "status not BLOCKED while blocked"),
+                        (facing(r, 60), "did not catch up with the person"))),
+    "armctl_waist": node_case(
+        "waist allowed; ArmControl takes rt/arm_sdk at 8 s while we hold the waist: let go within 0.5 s",
+        [(0, 15), (40, 15)], 18.0,
+        [(0.5, "waist", True), (STARTUP_S, "enable"), (8.0, "ext_arm", 1.0), (12.0, "ext_arm", 0.0)],
+        lambda r: fails((r["aborted"] is None, "aborted"), ("ARM_SDK_BUSY" in r["events"], "no ARM_SDK_BUSY"),
+                        (r["own_weight_after"](8.6, 12.0) == 0, "still publishing weight > 0 after 0.6 s"),
+                        (r["foreign_cmds"] == 0, "sent leg commands while blocked"),
+                        (r["owned_at"](17.5), "waist not taken back when arm_sdk was free again"),
+                        (facing(r, 15), "not facing the person at the end"))),
+    "waist_toggle": node_case(
+        "waist allowed, switched off at 6 s (hand over to the legs) and on again at 12 s",
+        [(0, 15), (8, 15), (10, -30), (40, -30)], 22.0,
+        [(0.5, "waist", True), (STARTUP_S, "enable"), (6.0, "waist", False), (12.0, "waist", True)],
+        lambda r: fails((r["aborted"] is None, "aborted"),
+                        (not r["owned_at"](8.0), "arm_sdk still held 2 s after waist off"),
+                        (r["owned_at"](21.0), "waist not taken back after waist on"),
+                        (facing(r, -30), "not facing the person"))),
+    "cycle": node_case(
+        "legs only: enable, disable at 6 s, enable again at 9 s", [(0, 20), (40, 20)], 16.0,
+        [(STARTUP_S, "enable"), (6.0, "disable"), (9.0, "enable")],
+        lambda r: fails((reply(r, 1)[0] and reply(r, 2)[0], "a command was refused"),
+                        (states_between(r, 6.05, 8.9) == {"IDLE"}, "not idle between the sessions"),
+                        (r["final"] == "TRACKING", "not tracking at the end"), (facing(r, 20, 10), "not facing"))),
+    "fsm": node_case(
+        "robot leaves the walking mode at 6 s: FAULT; enable refused until it is back", [(0, 20), (40, 20)], 14.0,
+        [(STARTUP_S, "enable"), (6.0, "fsm", 0), (7.0, "enable"), (8.0, "fsm", 801), (9.0, "enable")],
+        lambda r: fails(("FSM_NOT_801" in r["events"], "no FSM_NOT_801"),
+                        (states_between(r, 6.1, 8.9) == {"FAULT"}, "not FAULT after leaving 801"),
+                        (not reply(r, 1)[0] and "FSM_NOT_801" in reply(r, 1)[1], "enable not refused in FSM 0"),
+                        (reply(r, 2)[0] and r["final"] == "TRACKING", "did not track again"))),
+    "remote": node_case(
+        "remote button pressed while the waist is held: FAULT, arm_sdk released", [(0, 10), (40, 10)], 10.0,
+        [(0.5, "waist", True), (STARTUP_S, "enable"), (5.0, "keys", 0x20)],
+        lambda r: fails((r["aborted"] is not None and r["aborted"].startswith("REMOTE_BUTTON"), "did not abort"),
+                        (r["final"] == "FAULT", "not FAULT"), (r["final_weight"] == 0, "arm_sdk not released"),
+                        (r["own_weight_after"](5.7, 10.0) == 0, "arm_sdk weight > 0 after the abort ramp"))),
+    "body_limit": node_case(
+        "person keeps walking around the robot: stop at the body limit (170 deg from home)",
+        [(0, 0), (2, 0), (24, 230), (40, 230)], 30.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is None, "aborted"), (r["max_body"] < 176, "turned past the body limit"),
+                        ("BODY_LIMIT" in r["events"], "no BODY_LIMIT"))),
+    "mirrored_static": node_case(
+        "CV with a mirrored axis, person standing at +20 deg: RUNAWAY right at the first turn", [(0, 20), (40, 20)],
+        8.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is not None and r["aborted"].startswith("RUNAWAY"), "no RUNAWAY"),
+                        (r["max_body"] < 20, "turned too far before stopping")),
+        world={"mirrored": True}),
+    "mirrored_static_waist": node_case(
+        "same with the waist allowed", [(0, 20), (40, 20)], 8.0,
+        [(0.5, "waist", True), (STARTUP_S, "enable")],
+        lambda r: fails((r["aborted"] is not None and r["aborted"].startswith("RUNAWAY"), "no RUNAWAY"),
+                        (r["max_body"] < 15, "turned too far"), (r["final_weight"] == 0, "arm_sdk not released")),
+        world={"mirrored": True}),
+    "mirrored_walk": node_case(
+        "CV with a mirrored axis, person walks off-centre after the start: unverified search keeps the turn bounded",
+        [(0, 0), (2, 0), (4, 40), (40, 40)], 16.0, [(STARTUP_S, "enable")],
+        lambda r: fails((r["max_body"] < 80, "turned too far away")),
+        world={"mirrored": True}),
 }
 
 
+def run_case(impl, key, seed, verbose, quiet):
+    sc = SCENARIOS[key]
+    w = W.World(W.walk(sc["walk"]), seed=seed, **sc["world"])
+    logged = []
+
+    def log(*a):
+        s = " ".join(str(x) for x in a)
+        logged.append(s)
+        if not quiet:
+            print("  [%s] %s" % (impl, s))
+
+    print("=" * 30, "%s [%s]: %s" % (key, impl, sc["desc"]))
+    res = IMPLS[impl](w, sc, log, verbose)
+    tr, trace = res["tracker"], res["trace"]
+    e = sorted(w.seen_err)
+    t0, t1 = sc["late"]
+    r = dict(aborted=next((s.split("ABORT: ", 1)[1] for s in logged if s.startswith("ABORT:")), None),
+             handoffs=sum("hand-off to legs" in s for s in logged),
+             body=math.degrees(w.yaw), max_body=math.degrees(max(abs(w.yaw_min), abs(w.yaw_max))),
+             off_spot=100 * math.hypot(w.x, w.y),
+             median=math.degrees(e[len(e) // 2]) if e else float("nan"),
+             leg_cmds=len(w.leg_cmd_times), late_cmds=sum(1 for t in w.leg_cmd_times if t0 < t < t1),
+             blocked=w.blocked_cmds, foreign_cmds=w.foreign_cmds, arm_msgs=len(w.arm_log), final_weight=w.w,
+             events={c for x in trace for c in x["events"]},
+             final=trace[-1]["state"] if trace else None, facing_end=bool(trace and trace[-1]["facing"]),
+             sign_verified=bool(tr and tr.sign.verified), trace=trace, replies=res["replies"],
+             own_weight_after=lambda a, b: sum(1 for t, wt in w.arm_log if a <= t < b and wt > 0),
+             owned_at=lambda t: next((x["owned"] for x in trace if x["t"] >= t), None))
+    problems = sc["checks"](r) + (["leg command sent while our arm_sdk was engaged"] if r["blocked"] else [])
+    if impl == "v1" or not (tr and tr.active):
+        problems += ["arm_sdk not released"] if r["final_weight"] > 0 else []
+    print("RESULT %-21s %-4s %s | hand-offs %d, body %+.0f deg (max %.0f), off spot %.1f cm, target off centre "
+          "median %.1f deg, leg cmds %d (late %d)%s" % (
+              key, impl, "PASS" if not problems else "FAIL: " + "; ".join(problems), r["handoffs"], r["body"],
+              r["max_body"], r["off_spot"], r["median"], r["leg_cmds"], r["late_cmds"],
+              " | " + r["aborted"] if r["aborted"] else ""))
+    return not problems
+
+
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("scenarios", nargs="*", choices=[[]] + list(SCENARIOS), default=[],
-                   help="scenarios to run (default: all): " + ", ".join(SCENARIOS))
-    p.add_argument("-v", "--verbose", action="store_true", help="also print the tracker's 2 Hz status lines")
-    p.add_argument("--tracker", default=os.path.join(here, "..", "tracker", "red_tracker.py"))
+                   help="scenarios to run (default: all)")
+    p.add_argument("--impl", choices=["core", "v1", "both"], default="core",
+                   help="what to simulate: the core of the ROS node (default), the v1 tracker, or both")
+    p.add_argument("--seed", type=int, default=1, help="image noise seed")
+    p.add_argument("-v", "--verbose", action="store_true", help="also print the 2 Hz status lines")
+    p.add_argument("-q", "--quiet", action="store_true", help="only the RESULT lines")
+    p.add_argument("--list", action="store_true", help="list the scenarios and exit")
     a = p.parse_args()
-    tr = load_tracker(a.tracker)
+    if a.list:
+        for k, sc in SCENARIOS.items():
+            print("%-22s %-9s %s" % (k, "/".join(sc["impls"]), sc["desc"]))
+        return
+    impls = ["core", "v1"] if a.impl == "both" else [a.impl]
 
     failed = []
     for key in (a.scenarios or list(SCENARIOS)):
-        desc, scen, duration, kw, checks = SCENARIOS[key]
-        r = run_case(tr, "%s: %s" % (key, desc), scen, duration, show_status=a.verbose, **kw)
-        problems = checks(r) + (["leg command sent while arm_sdk engaged"] if r["blocked"] else []) + \
-            (["arm_sdk not released"] if r["final_weight"] > 0 else [])
-        print("RESULT %-8s %s | hand-offs %d, body %+.0f deg, off spot %.1f cm, target off centre median %.1f deg, "
-              "leg cmds %d (last 4 s: %d)%s" % (
-                  key, "PASS" if not problems else "FAIL: " + "; ".join(problems), r["handoffs"], r["body"],
-                  r["off_spot"], r["median"], r["leg_cmds"], r["late_cmds"],
-                  " | " + r["aborted"] if r["aborted"] else ""))
-        if problems:
-            failed.append(key)
+        for impl in impls:
+            if impl in SCENARIOS[key]["impls"] and not run_case(impl, key, a.seed, a.verbose, a.quiet):
+                failed.append("%s [%s]" % (key, impl))
     print("\n%s" % ("ALL PASSED" if not failed else "FAILED: " + ", ".join(failed)))
     sys.exit(1 if failed else 0)
 

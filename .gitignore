@@ -9,3 +9,7 @@ logs/
 previews/
 .DS_Store
 Thumbs.db
+# colcon
+build/
+install/
+log/

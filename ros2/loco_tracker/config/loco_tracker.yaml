@@ -1,0 +1,23 @@
+# LocoTracker parameters (docs/ros2-node.md). Read once at start; change them and restart the node.
+# Every field of core/params.py can be set here; the main ones:
+loco_tracker:
+  ros__parameters:
+    network_interface: eth0       # robot network for unitree_sdk2py
+    python: ""                    # interpreter of the robot process (needs unitree_sdk2py); "" = the node's own
+    shadow: false                 # read the robot, run everything, publish status, send NOTHING to the robot
+    use_waist: false              # waist (rt/arm_sdk) allowed at start; loco/use_waist changes it at run time
+    legs_enabled: true            # false = waist only (no steps)
+    position_hold: true           # odometry position hold while the legs turn
+    target_frames: "base_link pelvis"   # accepted header.frame_id of the target points
+    max_target_age: 0.6           # s: older points are dropped (TARGET_STALE)
+    lost_s: 0.8                   # s after the capture of the last point the target counts as visible
+    max_future_s: 0.5             # s: stamps further in the future are dropped (TARGET_STAMP)
+    facing_tol_deg: 10.0          # loco/status facing: |bearing| below this
+    search_enabled: true          # target walked out of view: turn where it went
+    search_sweep_deg: 150.0       # ... at most this far past the predicted heading
+    search_unverified_deg: 45.0   # ... at most this far past the last seen heading until the sign check passed (-1 = off)
+    search_giveup_s: 8.0
+    body_limit_deg: 170.0         # max body turn from home (loco/set_home)
+    sign_check: true              # RUNAWAY stop when the robot turns away from a static target
+    heartbeat_s: 1.0              # robot process: no heartbeat this long -> tracking off
+    error_throttle_s: 5.0         # loco/error: the same code at most this often
