@@ -18,7 +18,8 @@ OWN_ECHO_S = 0.1                # without the mark: our own echo can arrive this
 class LocoProcess:
     """The loco worker subprocess (loco_worker.py): SetVelocity calls and FSM readings."""
 
-    def __init__(self, iface, log, python=None, restart_s=5.0):
+    def __init__(self, iface, log, python=None, restart_s=5.0, shadow=False):
+        self.shadow = shadow
         self.iface, self.log, self.restart_s = iface, log, restart_s
         self.python = python or sys.executable
         self.script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "loco_worker.py")
@@ -32,7 +33,10 @@ class LocoProcess:
 
     def start(self):
         self.ready.clear()
-        self.proc = subprocess.Popen([self.python, "-u", self.script, "--iface", self.iface],
+        args = [self.python, "-u", self.script, "--iface", self.iface]
+        if self.shadow:
+            args.append("--shadow")
+        self.proc = subprocess.Popen(args,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1)
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
@@ -83,7 +87,8 @@ class LocoProcess:
     def close(self):
         if self.proc is None:
             return
-        self.send(0.0, 0.0, 0.0, 0.3)
+        if not self.shadow:
+            self.send(0.0, 0.0, 0.0, 0.3)
         try:
             self.proc.stdin.write("Q\n")
             self.proc.stdin.flush()
@@ -111,7 +116,7 @@ class SdkIO:
         self._Publisher, self._LowCmd_ = ChannelPublisher, LowCmd_
         ChannelFactoryInitialize(0, iface)
         # loco process first: it checks the FSM before the 500 Hz subscriber exists in this process
-        self.loco = LocoProcess(iface, log, python=loco_python)
+        self.loco = LocoProcess(iface, log, python=loco_python, shadow=shadow)
         if not self.loco.ready.wait(8.0):
             log("loco process not ready after 8 s: FSM unknown, tracking cannot start")
 

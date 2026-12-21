@@ -44,7 +44,9 @@ def _nodes(context):
                   remappings=[("loco/target", target)])]
     if _bool(get("red_target")):
         nodes.append(Node(package="loco_tracker", executable="red_target", name="red_target", namespace=ns,
-                          output="screen", parameters=[{"topic": target, "device": get("device")}]))
+                          output="screen", parameters=[{"topic": target, "device": get("device"),
+                                                       "green": _bool(get("green")),
+                                                       "fourcc": get("fourcc")}]))
     return nodes
 
 
@@ -58,7 +60,9 @@ def generate_launch_description():
         DeclareLaunchArgument("use_waist", default_value="", description="true: waist allowed at start"),
         DeclareLaunchArgument("network_interface", default_value="", description="robot network interface"),
         DeclareLaunchArgument("python", default_value="", description="interpreter with unitree_sdk2py"),
-        DeclareLaunchArgument("red_target", default_value="false", description="true: start the red hoodie CV"),
+        DeclareLaunchArgument("red_target", default_value="false", description="true: start the test color detector"),
         DeclareLaunchArgument("device", default_value="auto", description="red_target camera"),
+        DeclareLaunchArgument("green", default_value="false", description="Track a green object"),
+        DeclareLaunchArgument("fourcc", default_value="YUYV", description="Camera format, e.g. MJPG"),
         OpaqueFunction(function=_nodes),
     ])

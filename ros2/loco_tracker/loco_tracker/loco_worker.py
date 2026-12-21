@@ -38,6 +38,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="LocoTracker loco process (started by the robot process)")
     ap.add_argument("--iface", default="eth0", help="robot network interface for DDS")
     ap.add_argument("--fsm-period", type=float, default=1.0, help="seconds between FSM readings")
+    ap.add_argument("--shadow", action="store_true", help="read FSM without sending velocity commands")
     a = ap.parse_args(argv)
     for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", signal.SIGTERM)):
         signal.signal(s, _bye)
@@ -83,7 +84,7 @@ def main(argv=None):
                 continue
             if p[0] == "Q":
                 break
-            if p[0] == "V" and len(p) == 5:
+            if not a.shadow and p[0] == "V" and len(p) == 5:
                 t = time.time()
                 try:
                     code = client.SetVelocity(float(p[1]), float(p[2]), float(p[3]), float(p[4]))
@@ -91,7 +92,7 @@ def main(argv=None):
                     code = -1
                 say("ACK %d %.0f" % (code, (time.time() - t) * 1000))
     finally:
-        for _ in range(3):
+        for _ in range(0 if a.shadow else 3):
             try:
                 if client.SetVelocity(0.0, 0.0, 0.0, 0.3) == 0:
                     break

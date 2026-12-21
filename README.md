@@ -6,11 +6,6 @@ LocoTracker — ROS 2-нода, которая поворачивает робо
 
 **LocoTracker — единственная нода, которая отправляет роботу команды ходьбы** (`LocoClient`).
 
-> **Состояние.** Нода проверена без робота: симуляция, тесты с поддельным `unitree_sdk2py`, сборка colcon в
-> ROS 2 Humble. Логика поворота та же, что у автономного трекера v1, который прошёл живые тесты на нашем G1
-> ([docs/test-log.md](docs/test-log.md)). На живом роботе сама нода ещё не запускалась: первые тесты
-> 18 декабря, по их итогам README обновится.
-
 **Содержание:** [Быстрый старт](#быстрый-старт) · [Интерфейс](#интерфейс) ·
 [Правила для всех нод](#правила-для-всех-нод) · [Для CV](#для-cv) · [Для MainLogic](#для-mainlogic) ·
 [Режимы](#режимы) · [Безопасность](#безопасность) · [Параметры](#параметры) ·
@@ -77,8 +72,36 @@ ros2 service call /loco/enable std_srvs/srv/SetBool "{data: false}"
 | `network_interface` | из YAML (`eth0`) | сеть робота для `unitree_sdk2py` |
 | `python` | из YAML (пусто) | интерпретатор с `unitree_sdk2py` для процесса робота |
 | `params_file` | `config/loco_tracker.yaml` | файл параметров |
-| `red_target` | `false` | `true` — запустить и подставную CV (красная толстовка, см. ниже) |
+| `red_target` | `false` | `true` — запустить и тестовый детектор цвета |
+| `green` | `false` | при `red_target:=true` выбирает зелёную канистру вместо красной толстовки |
+| `fourcc` | `YUYV` | формат камеры, например `MJPG` |
 | `device` | `auto` | камера для `red_target`: `auto`, `/dev/videoN` или видеофайл |
+
+### Проверка с цветовой целью
+
+Для теста без внешней CV-ноды выберите один из вариантов. Оба запускают трекер в `shadow`.
+
+```bash
+# Красная толстовка
+ros2 launch loco_tracker loco_tracker.launch.py shadow:=true red_target:=true namespace:=/lab_test
+
+# Зелёная канистра
+ros2 launch loco_tracker loco_tracker.launch.py shadow:=true red_target:=true green:=true fourcc:=MJPG namespace:=/lab_test
+```
+
+При прямом запуске через `ros2 run` укажите переназначение топика явно.
+Пример для 15-секундной проверки после включения сервиса в режиме без движения
+
+```bash
+ros2 run loco_tracker loco_tracker --ros-args -r __ns:=/lab_test \
+  -r loco/target:=cv/rector_pos -p shadow:=true -p duration:=15.0 \
+  -p search_enabled:=false -p use_waist:=false -p body_limit_deg:=15.0 \
+  -p vyaw_max:=0.25 -p vyaw_min:=0.20 -p leg_cmd_duration:=0.3 -p leg_refresh_s:=0.12
+```
+
+Проверьте, что в статусе при видимой цели появляется `target_visible: true`.
+Таймер `duration` отсчитывает секунды с начала слежения и выключает его даже
+при отсутствии цели. Значение по умолчанию `-1` отключает таймер.
 
 ## Интерфейс
 
@@ -225,7 +248,7 @@ LocoTracker берёт только направление на цель в го
    LocoTracker, утилита печатает ещё курс цели в мире (`world`): человек стоит, робот поворачивается — `world`
    должен оставаться на месте. Там же видны возраст точек и частота.
 
-Пока CV-нода не готова, вместо неё есть `red_target`: вебкамера и детектор красного цвета из v1, публикует в
+Пока CV-нода не готова, вместо неё есть `red_target`: вебкамера и детектор красного или зелёного цвета, публикует в
 `cv/rector_pos` в нужном формате.
 
 ```bash
@@ -372,7 +395,7 @@ ros2/loco_tracker/                   ROS-пакет LocoTracker
   loco_tracker/sdk_io.py             его обмен с unitree_sdk2py
   loco_tracker/loco_worker.py        процесс ходьбы
   loco_tracker/core/                 логика слежения без ROS и SDK
-  loco_tracker/red_target.py         подставная CV: красная толстовка → cv/rector_pos
+  loco_tracker/red_target.py         тестовая цель: красная толстовка или зелёная канистра → cv/rector_pos
   loco_tracker/check_target.py       проверка точек CV: знак, возраст, частота
   launch/, config/
 ros2/loco_tracker_msgs/              сообщение LocoStatus

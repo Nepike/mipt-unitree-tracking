@@ -216,8 +216,10 @@ class RobotProcess(unittest.TestCase):
         self.assertTrue(w.call("enable")["ok"])
         w.pump(2.0)
         self.assertEqual(w.status()["state"], "TRACKING")
+        w.p.stdin.close()
+        self.assertEqual(w.p.wait(10), 0)
         self.assertFalse(w.log("ARM"))
-        self.assertFalse(turning(w.log("VEL")))
+        self.assertFalse(w.log("VEL"))
 
     def test_sigterm_stops_robot(self):
         w = self.start()

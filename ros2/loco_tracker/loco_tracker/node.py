@@ -38,7 +38,7 @@ from loco_tracker_msgs.msg import LocoStatus
 
 STATES = ["IDLE", "STARTING", "TRACKING", "SEARCHING", "LOST", "BLOCKED", "STOPPING", "FAULT"]
 # core.Params fields that are not ROS parameters: fixed for the node or set otherwise
-NOT_ROS = {"duration", "status_every", "dt"}
+NOT_ROS = {"status_every", "dt"}
 OPTIONAL = {"search_unverified_deg": "-1 = no limit"}     # None in Params <-> negative here
 PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 START_TIMEOUT = 15.0            # s for the robot process to say "ready" (SDK init, loco process start)
@@ -150,6 +150,14 @@ class LocoTrackerNode(Node):
             if name in NOT_ROS:
                 continue
             default = getattr(defaults, name)
+            if name == "duration":
+                raw = self.declare_parameter(name, -1.0, dyn).value
+                if raw == -1:
+                    continue
+                if type(raw) not in (float, int) or not 0 < raw < float("inf"):
+                    raise SystemExit("duration must be positive seconds or -1")
+                values[name] = float(raw)
+                continue
             if name in OPTIONAL:
                 default = -1.0 if default is None else float(default)
             raw = self.declare_parameter(name, default, dyn).value
@@ -291,7 +299,15 @@ class LocoTrackerNode(Node):
             v = s.get(f)
             setattr(m, f, float(v) if isinstance(v, (int, float)) and v is not None else math.nan)
         m.error = str(s.get("error") or "")
-        self.pub_status.publish(m)
+        self._publish(self.pub_status, m)
+
+    def _publish(self, publisher, message):
+        # SIGINT can invalidate the ROS context after the reader's initial check.
+        try:
+            publisher.publish(message)
+        except RuntimeError:
+            if self.context.ok():
+                raise
 
     def _error(self, code, text):
         now = time.monotonic()
@@ -303,7 +319,7 @@ class LocoTrackerNode(Node):
             print("[loco_tracker] %s: %s" % (code, text), file=sys.stderr, flush=True)
             return
         self.get_logger().warning("%s: %s" % (code, text))
-        self.pub_error.publish(String(data="%s: %s" % (code, text)))
+        self._publish(self.pub_error, String(data="%s: %s" % (code, text)))
 
     def _refusal(self, ok, message):
         if not ok and ":" in message:

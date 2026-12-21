@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in CV node: red hoodie on a camera -> geometry_msgs/PointStamped in base_link on cv/rector_pos.
+"""Stand-in CV node: red hoodie or green canister -> geometry_msgs/PointStamped in base_link on cv/rector_pos.
 
 For tests of LocoTracker before the colleagues' CV node is ready. Detector and camera code are those of the v1
 tracker (tracker/red_tracker.py). There is no depth: the point lies on the ray to the target at `distance` m.
@@ -85,16 +85,21 @@ class Camera(threading.Thread):
 
 
 class RedDetector:
-    def __init__(self, h_lo, h_hi, s_min, v_min, min_area):
+    def __init__(self, h_lo, h_hi, s_min, v_min, min_area, green=False):
+        self.green = green
         self.h_lo, self.h_hi, self.s_min, self.v_min, self.min_area = h_lo, h_hi, s_min, v_min, min_area
         self.k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
     def detect(self, bgr):
         hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2HSV)
-        m1 = cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.h_lo, 255, 255))
-        m2 = cv2.inRange(hsv, (self.h_hi, self.s_min, self.v_min), (180, 255, 255))
-        mask = cv2.morphologyEx(cv2.bitwise_or(m1, m2), cv2.MORPH_OPEN, self.k_open)
+        if self.green:
+            raw = cv2.inRange(hsv, (40, 85, 35), (85, 255, 255))
+        else:
+            m1 = cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.h_lo, 255, 255))
+            m2 = cv2.inRange(hsv, (self.h_hi, self.s_min, self.v_min), (180, 255, 255))
+            raw = cv2.bitwise_or(m1, m2)
+        mask = cv2.morphologyEx(raw, cv2.MORPH_OPEN, self.k_open)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k_close)
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
@@ -155,7 +160,7 @@ class RedTarget(Node):
         hfov = get("hfov_deg", 75.0)                    # webcam of v1; RealSense colour: 69.4
         w, h, fps = get("width", 640), get("height", 480), get("fps", 30)
         self.det = RedDetector(get("h_lo", 8), get("h_hi", 170), get("s_min", 140), get("v_min", 70),
-                               get("min_area", 0.01))
+                               get("min_area", 0.01), green=get("green", False))
         waist_topic = get("waist_topic", "")            # e.g. lowstate (unitree_hg/LowState); "" = waist at 0
         self.tan_half = math.tan(math.radians(hfov) / 2)
         self.waist = WaistHistory(self, waist_topic) if waist_topic else None
@@ -215,7 +220,14 @@ class RedTarget(Node):
             m.header.stamp.sec = int(t)
             m.header.stamp.nanosec = int((t - int(t)) * 1e9)
             m.point.x, m.point.y = self.distance * math.cos(b), self.distance * math.sin(b)
-            self.pub.publish(m)
+            if not self.running or not self.context.ok():
+                return
+            try:
+                self.pub.publish(m)
+            except RuntimeError:
+                if self.context.ok():
+                    raise
+                return
             self.last_pub = t
 
     def _report(self):
